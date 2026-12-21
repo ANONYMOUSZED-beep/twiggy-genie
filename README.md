@@ -1,6 +1,6 @@
 # Twiggy Genie
 
-This starter implements **evaluator identity, local authenticated MCP, and read-only catalogue tools**, using FastAPI, SQLite and the official Python MCP SDK. It does not implement normal signup/login, carts, ordering, or Genie chat.
+This starter implements **evaluator identity, authenticated local MCP, catalogue, carts, and order previews**, using FastAPI, SQLite and the official Python MCP SDK. It does not implement normal signup/login, order placement, or Genie chat.
 
 ## Run locally
 
@@ -63,6 +63,14 @@ TWIGGY_ORGANIZER_DATASET=twiggy_genie_v1.zip python -m unittest discover -s test
 
 Without the variable, only organizer-specific tests are skipped. These catalogue checks are not the competition's 25-intent end-to-end evaluation.
 
+## Cart and confirmation preview
+
+- `add_to_cart` takes exact `dish_id`, optional `restaurant_id`, and `quantity` (defaults to 1). It increments existing quantities by default. Use `mode: "set"` to set an exact quantity, with zero removing the item. Limits are 20 units per item and 50 distinct lines.
+- `view_cart` gives the authenticated user's cart and subtotal. The organizer data does not supply delivery fees or taxes; this slice does not invent them. It checks the whole cart against the profile's budget, not just the newly added item.
+- `preview_order` checks the current catalogue and cart, returns a unique confirmation ID valid for five minutes, and flags when the subtotal is **over** ₹2,000. The future ordering step will need a second explicit confirmation in that case. An actual cart edit or a new preview invalidates the previous ID. IDs are bound to the evaluator and the prices and quantities that were previewed; a changed catalogue price forces a fresh preview. No confirmation is issued for an empty or blocked cart.
+
+These tools do not submit or charge for orders. `place_order`, tracking, cancellation, the simulator, and natural-language confirmation are not implemented.
+
 ## Run all starter tests
 
 ```sh
@@ -73,4 +81,4 @@ These use FastAPI's TestClient, a loopback Uvicorn server and temporary SQLite d
 
 ## AI assistance
 
-An AI assistant drafted the evaluator auth, MCP transport and read-only catalogue slice, their tests, and the setup notes. Review and run the code yourself before including it in your entry. Record what you verified, changed, or rejected here; do not treat this note as evidence of participant review.
+An AI assistant drafted the evaluator auth, MCP transport, catalogue, cart and preview slices, their tests, and the setup notes. Review and run the code yourself before including it in your entry. Record what you verified, changed, or rejected here; do not treat this note as evidence of participant review.
