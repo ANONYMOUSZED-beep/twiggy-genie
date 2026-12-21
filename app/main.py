@@ -1,5 +1,6 @@
 """Twiggy's isolated evaluator identities. No commerce side effects."""
 from contextlib import asynccontextmanager, closing, contextmanager
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -10,9 +11,16 @@ from time import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
+from anyio import to_thread
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StringConstraints
+
+from app import catalogue
 
 Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -68,8 +76,104 @@ def resolve_eval_profile(path: Path, token: str) -> CurrentProfile | None:
     return CurrentProfile.model_validate(values)
 
 
-def create_app(db_path: str | Path | None = None) -> FastAPI:
+EVALUATOR_READ_SCOPE = "eval:read"
+
+
+class EvalTokenVerifier(TokenVerifier):
+    """The SDK checks the bearer header; our existing resolver binds it to a user."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        profile = await to_thread.run_sync(resolve_eval_profile, self.path, token)
+        if profile is None:
+            return None
+        return AccessToken(
+            token=token,
+            client_id="twiggy-evaluator",
+            subject=profile.user_id,
+            scopes=[EVALUATOR_READ_SCOPE],
+            claims=profile.model_dump(mode="json"),
+        )
+
+
+def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
+    mcp = FastMCP(
+        "Twiggy Genie",
+        instructions="Read-only synthetic catalogue. No cart or ordering tools.",
+        host="127.0.0.1",
+        streamable_http_path="/mcp",
+        stateless_http=True,
+        json_response=True,
+        token_verifier=EvalTokenVerifier(path),
+        # Judge-issued bearer only. Do not advertise a discovery endpoint for an OAuth server we don't have.
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl("http://127.0.0.1:8000"),
+            resource_server_url=None,
+            required_scopes=[EVALUATOR_READ_SCOPE],
+        ),
+    )
+
+    @mcp.tool()
+    def get_eval_profile() -> CurrentProfile:
+        """Return the evaluator profile bound to your bearer. Takes no user ID."""
+        access = get_access_token()
+        if access is None or access.claims is None:
+            raise PermissionError("Evaluator bearer required")
+        return CurrentProfile.model_validate(access.claims)
+
+    @mcp.tool()
+    async def search_restaurants(
+        city: str | None = None,
+        cuisine: str | None = None,
+        veg: bool | None = None,
+        max_price: catalogue.PriceCap = None,
+        min_rating: catalogue.RatingFloor = None,
+        min_spice_level: catalogue.SpiceFloor = None,
+        max_eta_minutes: catalogue.ETACap = None,
+        delivery_location: catalogue.DeliveryPoint | None = None,
+        limit: catalogue.SearchLimit = 20,
+    ) -> catalogue.SearchResult:
+        """Find open restaurants in your city with at least one eligible dish."""
+        profile = catalogue.SafetyProfile.model_validate(get_eval_profile().model_dump())
+        filters = catalogue.DishFilters(
+            veg=veg, max_price=max_price, min_spice_level=min_spice_level,
+            max_eta_minutes=max_eta_minutes, delivery_location=delivery_location,
+        )
+        return await to_thread.run_sync(partial(
+            catalogue.search, catalogue_path, profile, filters,
+            city=city, cuisine=cuisine, min_rating=min_rating, limit=limit,
+        ))
+
+    @mcp.tool()
+    async def get_menu(
+        restaurant_id: Annotated[str, Field(min_length=1, max_length=32)],
+        veg: bool | None = None,
+        max_price: catalogue.PriceCap = None,
+        min_spice_level: catalogue.SpiceFloor = None,
+        max_eta_minutes: catalogue.ETACap = None,
+        delivery_location: catalogue.DeliveryPoint | None = None,
+    ) -> catalogue.MenuResult:
+        """Read safe menu candidates by restaurant ID, within your profile's city and budget."""
+        profile = catalogue.SafetyProfile.model_validate(get_eval_profile().model_dump())
+        filters = catalogue.DishFilters(
+            veg=veg, max_price=max_price, min_spice_level=min_spice_level,
+            max_eta_minutes=max_eta_minutes, delivery_location=delivery_location,
+        )
+        return await to_thread.run_sync(catalogue.menu, catalogue_path, profile, restaurant_id, filters)
+
+    return mcp
+
+
+def create_app(
+    db_path: str | Path | None = None, *, catalogue_path: str | Path | None = None,
+) -> FastAPI:
     path = Path(db_path if db_path is not None else os.getenv("TWIGGY_DB_PATH", ".twiggy/eval.sqlite3"))
+
+    cat_path = Path(catalogue_path) if catalogue_path is not None else catalogue.catalogue_db_path()
+    mcp = build_mcp(path, cat_path)
+    mcp_http_app = mcp.streamable_http_app()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -89,7 +193,8 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                     expires_at INTEGER NOT NULL
                 );
             """)
-        yield
+        async with mcp.session_manager.run():
+            yield
 
     application = FastAPI(title="Twiggy Genie: evaluator auth seed", lifespan=lifespan)
 
@@ -132,6 +237,8 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         response.headers["Cache-Control"] = "no-store"
         return profile
 
+    # Mount after the existing API routes so the MCP app does not shadow them.
+    application.mount("/", mcp_http_app)
     return application
 
 
