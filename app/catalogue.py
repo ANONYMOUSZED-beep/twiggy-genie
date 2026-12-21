@@ -135,6 +135,29 @@ def eta_minutes(prep_minutes: int, restaurant: sqlite3.Row, target: DeliveryPoin
     return prep_minutes + ceil(distance_km * ROAD_FACTOR * 60 / TRAVEL_KM_PER_HOUR)
 
 
+def dish_allergen_tags(row: sqlite3.Row) -> set[str]:
+    tags = set(json.loads(row["allergens_json"]))
+    if row["veg_type"] == "egg":
+        tags.add("egg")
+    return tags
+
+
+def food_block_reason(
+    profile: SafetyProfile, row: sqlite3.Row, allergen_tags: set[str],
+) -> Literal["allergen", "diet"] | None:
+    if allergen_tags & profile_allergens(profile):
+        return "allergen"
+    veg_type = row["veg_type"]
+    is_veg = veg_type == "veg" and "egg" not in allergen_tags
+    if profile.diet in ("veg", "jain") and not is_veg:
+        return "diet"
+    if profile.diet == "jain" and not row["jain_friendly"]:
+        return "diet"
+    if profile.diet == "eggetarian" and not (is_veg or veg_type == "egg"):
+        return "diet"
+    return None
+
+
 def matching_dishes(
     connection: sqlite3.Connection,
     restaurant: sqlite3.Row,
@@ -142,26 +165,16 @@ def matching_dishes(
     filters: DishFilters,
 ) -> list[Dish]:
     cap = min(profile.budget, filters.max_price) if filters.max_price is not None else profile.budget
-    allergen_blocklist = profile_allergens(profile)
     candidates = connection.execute(
         "SELECT * FROM dishes WHERE restaurant_id = ? AND price <= ? ORDER BY price, id",
         (restaurant["id"], cap),
     )
     result = []
     for row in candidates:
-        allergen_tags = set(json.loads(row["allergens_json"]))
-        veg_type = row["veg_type"]
-        if veg_type == "egg":
-            allergen_tags.add("egg")
-        if allergen_tags & allergen_blocklist:
+        allergen_tags = dish_allergen_tags(row)
+        if food_block_reason(profile, row, allergen_tags) is not None:
             continue
-        is_veg = veg_type == "veg" and "egg" not in allergen_tags
-        if profile.diet in ("veg", "jain") and not is_veg:
-            continue
-        if profile.diet == "jain" and not row["jain_friendly"]:
-            continue
-        if profile.diet == "eggetarian" and not (is_veg or veg_type == "egg"):
-            continue
+        is_veg = row["veg_type"] == "veg" and "egg" not in allergen_tags
         if filters.veg is not None and filters.veg != is_veg:
             continue
         if filters.min_spice_level is not None and row["spice_level"] < filters.min_spice_level:

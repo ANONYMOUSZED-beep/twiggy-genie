@@ -2,6 +2,8 @@
 import asyncio
 import os
 import socket
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -14,6 +16,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 import uvicorn
 
+from app.cart import CONFIRMATION_TTL_SECONDS, active_preview
+from app.catalogue import SafetyProfile
 from app.main import create_app
 from app.seed_catalogue import seed_catalogue
 
@@ -32,7 +36,7 @@ INITIALIZE = {
 PROFILE = {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500}
 
 
-class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
+class StreamableHTTPFixture:
     @classmethod
     def setUpClass(cls):
         folder = cls.enterClassContext(TemporaryDirectory())
@@ -40,13 +44,15 @@ class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         cls.url = f"http://127.0.0.1:{port}"
-        catalogue_path = Path(folder) / "catalogue.sqlite3"
+        cls.catalogue_path = Path(folder) / "catalogue.sqlite3"
+        catalogue_path = cls.catalogue_path
+        cls.auth_db = Path(folder) / "mcp.sqlite3"
         if ORGANIZER_ARCHIVE:
             counts = seed_catalogue(Path(ORGANIZER_ARCHIVE), catalogue_path)
             if counts != (120, 3000):
                 raise AssertionError(f"Unexpected seed counts: {counts}")
         server = uvicorn.Server(uvicorn.Config(
-            create_app(Path(folder) / "mcp.sqlite3", catalogue_path=catalogue_path),
+            create_app(cls.auth_db, catalogue_path=catalogue_path),
             host="127.0.0.1",
             port=port,
             loop="asyncio",
@@ -69,12 +75,31 @@ class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("Uvicorn did not start on the test listener")
             sleep(0.02)
 
-    async def mint(self, profile):
-        async with httpx.AsyncClient(base_url=self.url, trust_env=False) as client:
+    @classmethod
+    async def mint(cls, profile):
+        async with httpx.AsyncClient(base_url=cls.url, trust_env=False) as client:
             response = await client.post("/api/eval/token", json=profile)
             response.raise_for_status()
             return response.json()["token"]
 
+    @classmethod
+    @asynccontextmanager
+    async def connect_mcp(cls, token):
+        async with httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {token}"}, trust_env=False,
+        ) as client:
+            async with streamable_http_client(f"{cls.url}/mcp", http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    yield session
+
+    @classmethod
+    async def call_mcp_tool(cls, token, tool, arguments):
+        async with cls.connect_mcp(token) as session:
+            return await session.call_tool(tool, arguments)
+
+
+class StreamableHTTPSmokeTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTestCase):
     async def initialize_request(self, *, token=None, origin=None):
         headers = {"Accept": "application/json, text/event-stream"}
         if token is not None:
@@ -95,7 +120,11 @@ class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(handshake.serverInfo.name, "Twiggy Genie")
                     tools = (await session.list_tools()).tools
                     by_name = {tool.name: tool for tool in tools}
-                    self.assertEqual(set(by_name), {"get_eval_profile", "search_restaurants", "get_menu"})
+                    stable_tools = {
+                        "get_eval_profile", "search_restaurants", "get_menu",
+                        "add_to_cart", "view_cart", "preview_order",
+                    }
+                    self.assertTrue(stable_tools <= by_name.keys(), stable_tools - by_name.keys())
                     self.assertEqual(by_name["get_eval_profile"].inputSchema["type"], "object")
                     self.assertIn("user_id", by_name["get_eval_profile"].outputSchema["properties"])
                     self.assertIn("restaurant_id", by_name["get_menu"].inputSchema["properties"])
@@ -224,3 +253,118 @@ class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((mismatch["status"], mismatch["restaurants"]), ("city_mismatch", []))
         results = await self.call_catalogue(token, "search_restaurants", {"limit": 50})
         self.assertNotIn("R013", {r["id"] for r in results["restaurants"]})
+
+    @unittest.skipUnless(ORGANIZER_ARCHIVE, "set TWIGGY_ORGANIZER_DATASET to run organizer-backed tests")
+    async def test_cart_uses_exact_ids_and_revalidates_all_guardrails(self):
+        token = await self.mint(PROFILE)
+        cases = [
+            ({"dish_id": "D9999"}, "not_found"),
+            ({"dish_id": "D0026"}, "not_found"),  # Mumbai restaurant for a Bengaluru profile
+            ({"dish_id": "D0301"}, "closed"),  # seeded-closed R013
+            ({"dish_id": "D0002"}, "diet"),
+            ({"dish_id": "D0010"}, "allergen"),
+            ({"dish_id": "D0001", "restaurant_id": "R007"}, "restaurant_mismatch"),
+            ({"dish_id": "D0001", "quantity": 0}, "invalid_quantity"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                rejected = await self.call_catalogue(token, "add_to_cart", args)
+                self.assertEqual(rejected["status"], expected)
+                self.assertEqual(rejected["items"], [])
+        ok = await self.call_catalogue(token, "add_to_cart", {"dish_id": "D0001"})
+        self.assertEqual(ok["subtotal"], 343)
+        rejected = await self.call_catalogue(token, "add_to_cart", {"dish_id": "D0001"})
+        self.assertEqual(rejected["status"], "budget_exceeded")
+        current = await self.call_catalogue(token, "view_cart", {})
+        self.assertEqual((current["subtotal"], current["revision"]), (343, 1))
+        self.assertEqual(current["items"][0]["quantity"], 1)
+
+    @unittest.skipUnless(ORGANIZER_ARCHIVE, "set TWIGGY_ORGANIZER_DATASET to run organizer-backed tests")
+    async def test_cart_tenant_isolation_and_serialized_edits(self):
+        profile = {**PROFILE, "budget": 5000}
+        own, other = await asyncio.gather(self.mint(profile), self.mint(profile))
+        await asyncio.gather(
+            self.call_catalogue(own, "add_to_cart", {"dish_id": "D0001"}),
+            self.call_catalogue(own, "add_to_cart", {"dish_id": "D0001"}),
+        )
+        own_cart, other_cart = await asyncio.gather(
+            self.call_catalogue(own, "view_cart", {}), self.call_catalogue(other, "view_cart", {}),
+        )
+        self.assertEqual((own_cart["items"][0]["quantity"], own_cart["revision"]), (2, 2))
+        self.assertEqual((other_cart["items"], other_cart["revision"]), ([], 0))
+        empty = await self.call_catalogue(other, "preview_order", {})
+        self.assertEqual(empty["status"], "empty_cart")
+        self.assertIsNone(empty["confirmation_id"])
+        excessive = await self.call_catalogue(own, "add_to_cart", {"dish_id": "D0001", "quantity": 20})
+        self.assertEqual(excessive["status"], "quantity_limit")
+
+    @unittest.skipUnless(ORGANIZER_ARCHIVE, "set TWIGGY_ORGANIZER_DATASET to run organizer-backed tests")
+    async def test_preview_user_binding_expiry_and_edit_invalidation(self):
+        profile = {**PROFILE, "budget": 5000}
+        safety = SafetyProfile.model_validate(profile)
+        own, other = await asyncio.gather(self.mint(profile), self.mint(profile))
+        own_id = (await self.load_profile(own))["user_id"]
+        other_id = (await self.load_profile(other))["user_id"]
+        await self.call_catalogue(own, "add_to_cart", {"dish_id": "D0001"})
+        with patch("app.cart.time", return_value=100):
+            preview = await self.call_catalogue(own, "preview_order", {})
+            original = preview["confirmation_id"]
+            self.assertIsNotNone(original)
+            self.assertEqual(preview["expires_at"], 100 + CONFIRMATION_TTL_SECONDS)
+            self.assertTrue(active_preview(self.auth_db, self.catalogue_path, own_id, safety, original))
+            self.assertFalse(active_preview(self.auth_db, self.catalogue_path, other_id, safety, original))
+            with closing(sqlite3.connect(self.auth_db)) as db:
+                stored = db.execute("SELECT digest FROM cart_previews WHERE user_id = ?", (own_id,)).fetchone()
+            self.assertIsNotNone(stored)
+            self.assertNotEqual(stored[0], original.encode())
+            rejected = await self.call_catalogue(own, "add_to_cart", {"dish_id": "D0010"})
+            self.assertEqual(rejected["status"], "allergen")
+            self.assertTrue(active_preview(self.auth_db, self.catalogue_path, own_id, safety, original))
+            no_op = await self.call_catalogue(own, "add_to_cart", {"dish_id": "D0001", "quantity": 1, "mode": "set"})
+            self.assertEqual(no_op["revision"], 1)
+            self.assertTrue(active_preview(self.auth_db, self.catalogue_path, own_id, safety, original))
+        with patch("app.cart.time", return_value=100 + CONFIRMATION_TTL_SECONDS):
+            self.assertFalse(active_preview(self.auth_db, self.catalogue_path, own_id, safety, original))
+        with patch("app.cart.time", return_value=200):
+            replacement = await self.call_catalogue(own, "preview_order", {})
+            self.assertNotEqual(original, replacement["confirmation_id"])
+            self.assertFalse(active_preview(self.auth_db, self.catalogue_path, own_id, safety, original))
+            self.assertTrue(active_preview(self.auth_db, self.catalogue_path, own_id, safety, replacement["confirmation_id"]))
+            revised = await self.call_catalogue(own, "add_to_cart", {"dish_id": "D0001", "quantity": 2, "mode": "set"})
+            self.assertEqual((revised["subtotal"], revised["revision"]), (686, 2))
+            self.assertFalse(active_preview(self.auth_db, self.catalogue_path, own_id, safety, replacement["confirmation_id"]))
+            removed = await self.call_catalogue(own, "add_to_cart", {"dish_id": "D0001", "quantity": 0, "mode": "set"})
+            self.assertEqual((removed["subtotal"], removed["revision"]), (0, 3))
+
+    @unittest.skipUnless(ORGANIZER_ARCHIVE, "set TWIGGY_ORGANIZER_DATASET to run organizer-backed tests")
+    async def test_preview_threshold_is_strictly_above_two_thousand(self):
+        token = await self.mint({**PROFILE, "budget": 5000})
+        await self.call_catalogue(token, "add_to_cart", {"dish_id": "D0004", "quantity": 2})
+        await self.call_catalogue(token, "add_to_cart", {"dish_id": "D0915", "quantity": 7})
+        exact = await self.call_catalogue(token, "preview_order", {})
+        self.assertEqual(exact["cart"]["subtotal"], 2000)
+        self.assertFalse(exact["requires_extra_confirmation"])
+        await self.call_catalogue(token, "add_to_cart", {"dish_id": "D0915"})
+        higher = await self.call_catalogue(token, "preview_order", {})
+        self.assertEqual(higher["cart"]["subtotal"], 2204)
+        self.assertTrue(higher["requires_extra_confirmation"])
+        self.assertIsNotNone(higher["confirmation_id"])
+
+    @unittest.skipUnless(ORGANIZER_ARCHIVE, "set TWIGGY_ORGANIZER_DATASET to run organizer-backed tests")
+    async def test_preview_rechecks_pricing_without_cart_edit(self):
+        profile = {**PROFILE, "budget": 5000}
+        safety = SafetyProfile.model_validate(profile)
+        token = await self.mint(profile)
+        user_id = (await self.load_profile(token))["user_id"]
+        await self.call_catalogue(token, "add_to_cart", {"dish_id": "D0001"})
+        preview = await self.call_catalogue(token, "preview_order", {})
+        self.assertTrue(active_preview(self.auth_db, self.catalogue_path, user_id, safety, preview["confirmation_id"]))
+        with closing(sqlite3.connect(self.catalogue_path)) as db, db:
+            db.execute("UPDATE dishes SET price = price + 1 WHERE id = ?", ("D0001",))
+        try:
+            current = await self.call_catalogue(token, "view_cart", {})
+            self.assertEqual((current["subtotal"], current["revision"]), (344, 1))
+            self.assertFalse(active_preview(self.auth_db, self.catalogue_path, user_id, safety, preview["confirmation_id"]))
+        finally:
+            with closing(sqlite3.connect(self.catalogue_path)) as db, db:
+                db.execute("UPDATE dishes SET price = price - 1 WHERE id = ?", ("D0001",))

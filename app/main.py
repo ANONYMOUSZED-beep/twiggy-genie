@@ -20,7 +20,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StringConstraints
 
-from app import catalogue
+from app import cart, catalogue
 
 Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -101,7 +101,7 @@ class EvalTokenVerifier(TokenVerifier):
 def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
     mcp = FastMCP(
         "Twiggy Genie",
-        instructions="Read-only synthetic catalogue. No cart or ordering tools.",
+        instructions="Synthetic catalogue, cart and confirmation preview. Orders are not placed.",
         host="127.0.0.1",
         streamable_http_path="/mcp",
         stateless_http=True,
@@ -163,6 +163,35 @@ def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
         )
         return await to_thread.run_sync(catalogue.menu, catalogue_path, profile, restaurant_id, filters)
 
+    @mcp.tool()
+    async def add_to_cart(
+        dish_id: Annotated[str, Field(min_length=1, max_length=32)],
+        quantity: cart.Quantity = 1,
+        mode: cart.EditMode = "increment",
+        restaurant_id: Annotated[str | None, Field(min_length=1, max_length=32)] = None,
+    ) -> cart.CartResult:
+        """Add an exact menu item; use mode=set to set quantity, or 0 to remove it."""
+        identity = get_eval_profile()
+        profile = catalogue.SafetyProfile.model_validate(identity.model_dump())
+        return await to_thread.run_sync(
+            cart.edit, path, catalogue_path, identity.user_id, profile,
+            dish_id, quantity, mode, restaurant_id,
+        )
+
+    @mcp.tool()
+    async def view_cart() -> cart.CartResult:
+        """Read the active cart for the authenticated evaluator."""
+        identity = get_eval_profile()
+        profile = catalogue.SafetyProfile.model_validate(identity.model_dump())
+        return await to_thread.run_sync(cart.view, path, catalogue_path, identity.user_id, profile)
+
+    @mcp.tool()
+    async def preview_order() -> cart.PreviewResult:
+        """Preview the cart and return a short-lived confirmation ID. Does not order or charge."""
+        identity = get_eval_profile()
+        profile = catalogue.SafetyProfile.model_validate(identity.model_dump())
+        return await to_thread.run_sync(cart.preview, path, catalogue_path, identity.user_id, profile)
+
     return mcp
 
 
@@ -193,6 +222,7 @@ def create_app(
                     expires_at INTEGER NOT NULL
                 );
             """)
+            cart.initialize_schema(connection)
         async with mcp.session_manager.run():
             yield
 
