@@ -79,6 +79,10 @@ python -m unittest discover -s tests -v
 
 These use FastAPI's TestClient, a loopback Uvicorn server and temporary SQLite databases. They are not the competition's end-to-end intent evaluations.
 
+## Checkout acceptance scaffold
+
+The next-step tests and participant implementation notes are in [CHECKOUT_HANDOFF.md](CHECKOUT_HANDOFF.md). The tests are opt-in until checkout exists. They do not place orders and are not the official intent evaluation.
+
 ## AI assistance
 
-An AI assistant drafted the evaluator auth, MCP transport, catalogue, cart and preview slices, their tests, and the setup notes. Review and run the code yourself before including it in your entry. Record what you verified, changed, or rejected here; do not treat this note as evidence of participant review.
+An AI assistant drafted the evaluator auth, MCP transport, catalogue, cart and preview slices, their tests, the setup notes, and the checkout acceptance scaffold. Review and run the code yourself before including it in your entry. Record what you verified, changed, or rejected here; do not treat this note as evidence of participant review.

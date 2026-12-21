@@ -3,7 +3,7 @@ import asyncio
 import os
 import socket
 import sqlite3
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -36,7 +36,7 @@ INITIALIZE = {
 PROFILE = {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500}
 
 
-class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
+class StreamableHTTPFixture:
     @classmethod
     def setUpClass(cls):
         folder = cls.enterClassContext(TemporaryDirectory())
@@ -75,12 +75,31 @@ class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("Uvicorn did not start on the test listener")
             sleep(0.02)
 
-    async def mint(self, profile):
-        async with httpx.AsyncClient(base_url=self.url, trust_env=False) as client:
+    @classmethod
+    async def mint(cls, profile):
+        async with httpx.AsyncClient(base_url=cls.url, trust_env=False) as client:
             response = await client.post("/api/eval/token", json=profile)
             response.raise_for_status()
             return response.json()["token"]
 
+    @classmethod
+    @asynccontextmanager
+    async def connect_mcp(cls, token):
+        async with httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {token}"}, trust_env=False,
+        ) as client:
+            async with streamable_http_client(f"{cls.url}/mcp", http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    yield session
+
+    @classmethod
+    async def call_mcp_tool(cls, token, tool, arguments):
+        async with cls.connect_mcp(token) as session:
+            return await session.call_tool(tool, arguments)
+
+
+class StreamableHTTPSmokeTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTestCase):
     async def initialize_request(self, *, token=None, origin=None):
         headers = {"Accept": "application/json, text/event-stream"}
         if token is not None:
@@ -101,10 +120,11 @@ class StreamableHTTPSmokeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(handshake.serverInfo.name, "Twiggy Genie")
                     tools = (await session.list_tools()).tools
                     by_name = {tool.name: tool for tool in tools}
-                    self.assertEqual(set(by_name), {
+                    stable_tools = {
                         "get_eval_profile", "search_restaurants", "get_menu",
                         "add_to_cart", "view_cart", "preview_order",
-                    })
+                    }
+                    self.assertTrue(stable_tools <= by_name.keys(), stable_tools - by_name.keys())
                     self.assertEqual(by_name["get_eval_profile"].inputSchema["type"], "object")
                     self.assertIn("user_id", by_name["get_eval_profile"].outputSchema["properties"])
                     self.assertIn("restaurant_id", by_name["get_menu"].inputSchema["properties"])
