@@ -1,0 +1,7 @@
+.venv
+.twiggy
+.env*
+*.zip
+**/__pycache__
+tests
+.ruff_cache

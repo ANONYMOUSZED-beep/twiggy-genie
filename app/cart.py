@@ -1,19 +1,19 @@
 """Evaluator carts and non-ordering previews. All state is scoped to bearer identity."""
 
-from contextlib import closing, contextmanager
+import json
+import secrets
+import sqlite3
 from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
-import json
 from pathlib import Path
-import secrets
-import sqlite3
 from time import time
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from app import catalogue
+from app.storage import transaction as cart_transaction
 
 MAX_ITEM_QUANTITY = 20
 MAX_DISTINCT_ITEMS = 50
@@ -86,17 +86,6 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
             requires_extra_confirmation INTEGER NOT NULL CHECK (requires_extra_confirmation IN (0, 1))
         );
     """)
-
-
-@contextmanager
-def cart_transaction(path: Path, *, write: bool):
-    with closing(sqlite3.connect(path, timeout=5.0)) as db:
-        db.row_factory = sqlite3.Row
-        with db:
-            db.execute("PRAGMA foreign_keys = ON")
-            # Serialize edits and previews; reads see one consistent cart version.
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield db
 
 
 def cart_state(db: sqlite3.Connection, user_id: str) -> tuple[int, dict[str, int]]:
@@ -279,7 +268,7 @@ def preview(
                 cart_digest = excluded.cart_digest, expires_at = excluded.expires_at,
                 requires_extra_confirmation = excluded.requires_extra_confirmation
             """,
-            (user_id, digest_text(confirmation_id), revision, cart_fingerprint(cart), expires_at, extra),
+            (user_id, digest_text(confirmation_id), revision, cart_fingerprint(cart), expires_at, int(extra)),
         )
         return PreviewResult(
             status="ok",
@@ -334,7 +323,10 @@ def swap(path, cat, uid, dish_id, replacement_id, revision):
         if result.status != "ok":
             return before.model_copy(update={"status": result.status})
         db.execute("DELETE FROM cart_lines WHERE user_id=? AND dish_id=?", (uid, dish_id))
-        db.execute("INSERT OR REPLACE INTO cart_lines VALUES (?,?,?)", (uid, replacement_id, count))
+        db.execute(
+            "INSERT INTO cart_lines VALUES (?,?,?) ON CONFLICT(user_id,dish_id) DO UPDATE SET quantity=excluded.quantity",
+            (uid, replacement_id, count),
+        )
         db.execute("UPDATE cart_revisions SET revision=revision+1 WHERE user_id=?", (uid,))
         db.execute("DELETE FROM cart_previews WHERE user_id=?", (uid,))
         return result

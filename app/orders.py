@@ -34,6 +34,7 @@ class Result(BaseModel):
 
 def initialize(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS dialogue(user_id TEXT REFERENCES eval_users, conversation TEXT, data TEXT, PRIMARY KEY(user_id,conversation));
     CREATE TABLE IF NOT EXISTS invites(user_id TEXT PRIMARY KEY REFERENCES eval_users, digest BLOB UNIQUE, expires INTEGER);
     CREATE TABLE IF NOT EXISTS orders (
         id TEXT PRIMARY KEY, user_id TEXT REFERENCES eval_users, placed INTEGER,
@@ -73,7 +74,10 @@ def place(path, cat, identity, confirmation_id, confirmed, extra_confirmed):
                 "SELECT 1 FROM approvals WHERE user_id=? AND digest=?", (uid, proof)
             ).fetchone()
             if not first or not extra_confirmed:
-                db.execute("INSERT OR REPLACE INTO approvals VALUES (?,?)", (uid, proof))
+                db.execute(
+                    "INSERT INTO approvals VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET digest=excluded.digest",
+                    (uid, proof),
+                )
                 return Result(status="extra_confirmation_required")
         address = db.execute("SELECT address FROM accounts WHERE user_id=?", (uid,)).fetchone()
         order = Order(
@@ -81,7 +85,7 @@ def place(path, cat, identity, confirmation_id, confirmed, extra_confirmed):
             state="PLACED",
             placed_at=int(now()),
             cart=current,
-            address=address[0] if address else identity.city,
+            address=address["address"] if address else identity.city,
         )
         db.execute(
             "INSERT INTO orders VALUES (?,?,?,?,?,0)",
@@ -101,7 +105,7 @@ def read(path, uid, order_id=None, cancel=False):
     with cart.cart_transaction(path, write=cancel) as db:
         if order_id is None:
             row = db.execute(
-                "SELECT * FROM orders WHERE user_id=? ORDER BY placed DESC,rowid DESC LIMIT 1", (uid,)
+                "SELECT * FROM orders WHERE user_id=? ORDER BY placed DESC,id DESC LIMIT 1", (uid,)
             ).fetchone()
         else:
             row = db.execute("SELECT * FROM orders WHERE user_id=? AND id=?", (uid, order_id)).fetchone()

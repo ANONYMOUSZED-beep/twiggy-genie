@@ -224,3 +224,7 @@ __marimo__/
 
 # Local Twiggy SQLite database
 .twiggy/
+
+.vercel
+.env*
+!.env.example

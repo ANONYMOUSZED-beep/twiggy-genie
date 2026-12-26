@@ -12,7 +12,7 @@ flowchart LR
     Web -->|Commerce adapter| Tools
     Tools --> Commerce[Catalogue, carts and orders]
     Commerce --> Cat[(Read-only catalogue)]
-    Commerce --> State[(SQLite commerce)]
+    Commerce --> State[(Neon PostgreSQL or local SQLite)]
     Web -->|Accounts and group links| State
 ~~~
 
@@ -34,6 +34,8 @@ The importer reads only allowlisted fields. Restaurant descriptions never reach 
 | orders | ID, owner, immutable priced snapshot, address, placement time and terminal cancellation flag |
 | invites | One expiring, single-use capability digest per host |
 
+Hosted commerce uses Neon through a psycopg connection pool. A PostgreSQL transaction advisory lock serializes writes across instances and repeatable-read transactions give readers a consistent snapshot. This favors correctness at demo scale and limits write throughput. The dialogue table stores per-user conversation state, including the short-lived pending confirmation, across serverless invocations. Only the organizer catalogue is cached in temporary storage.
+
 The catalogue is a separate SQLite file rebuilt from the ZIP. Keep it immutable while serving. The commerce database persists independently. SQLite serializes writers with BEGIN IMMEDIATE for cart mutations, contributions and checkout. A cart can contain items from several open venues in the same city. Travel estimates apply per dish. ETA equals prep minutes plus rounded-up travel at 20 km/h along 1.3 times the great-circle distance. The simulator uses an accelerated clock independent of ETA.
 
 ## Ordering and consent
@@ -46,7 +48,7 @@ The catalogue is a separate SQLite file rebuilt from the ZIP. Keep it immutable 
 
 ## Operating limits
 
-- Single process and persistent local disk. The last 2,048 chat sessions, pending chat approvals and per-IP throttles are in memory. A restart preserves accounts, carts, orders and the simulated clock. Start a fresh preview in chat after restart.
+- Local SQLite mode uses a single process and persistent local disk. The last 2,048 chat sessions, pending chat approvals and per-IP throttles are in memory. A restart preserves accounts, carts, orders and the simulated clock. Start a fresh preview in chat after restart.
 - The in-process SDK call avoids a loopback HTTP hop. Separate SDK transport tests exercise the actual remote protocol, origin checks and bearer enforcement.
-- Catalogue search fans out to multiple menus to find the best match. This is practical at 20 venues per city. A larger catalogue would benefit from indexed dish-level retrieval. A high-write deployment would need a shared transactional database, distributed rate limits and shared conversation storage.
+- Catalogue search fans out to multiple menus to find the best match. This is practical at 20 venues per city. A larger catalogue would benefit from indexed dish-level retrieval. At higher traffic use per-cart locking and distributed rate limits. The deployed rate limits are per instance.
 - A synthetic demo cannot verify real kitchen safety or human intent in a third-party client. Use HTTPS, protect provider credentials and set public ingress limits. Use test addresses and periodically expire demo data. No payments, courier dispatch or geocoding are connected.

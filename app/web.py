@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from app import catalogue, genie, group, orders
+from app import catalogue, genie, group, orders, storage
 from app.main import (
     TOKEN_TTL_SECONDS,
     EvalProfile,
@@ -52,7 +52,7 @@ def derive(password, salt):
 def issue(db, uid):
     raw = secrets.token_urlsafe(32)
     db.execute(
-        "INSERT OR REPLACE INTO eval_tokens VALUES (?,?,?)",
+        "INSERT INTO eval_tokens VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at",
         (token_digest(raw), uid, int(time()) + TOKEN_TTL_SECONDS),
     )
     return {"token": raw}
@@ -193,6 +193,25 @@ def register(app, path, cat_path, mcp, current):
             stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
         )
 
+    def restore(key, session):
+        with database(path, write=False) as db:
+            row = db.execute("SELECT data FROM dialogue WHERE user_id=? AND conversation=?", key).fetchone()
+        state = json.loads(row["data"]) if row else {}
+        session.pending = state.get("pending")
+        session.extra = state.get("extra", False)
+        session.constraints = state.get("constraints", {})
+
+    def remember(key, session):
+        state = json.dumps(
+            dict(pending=session.pending, extra=session.extra, constraints=session.constraints),
+            default=list,
+        )
+        with database(path) as db:
+            db.execute(
+                "INSERT INTO dialogue VALUES(?,?,?) ON CONFLICT(user_id,conversation) DO UPDATE SET data=excluded.data",
+                (*key, state),
+            )
+
     @app.post("/api/chat")
     async def chat(message: Message, user=Depends(current)):
         key = (user.user_id, message.conversation)
@@ -210,8 +229,12 @@ def register(app, path, cat_path, mcp, current):
 
             async def run():
                 async with session.lock:
+                    if storage.hosted():
+                        await asyncio.to_thread(restore, key, session)
                     last = await asyncio.to_thread(orders.read, path, user.user_id)
                     reply = await session.respond(message.text, user, call, last.order)
+                    if storage.hosted():
+                        await asyncio.to_thread(remember, key, session)
                     for word in reply.split(" "):
                         await queue.put({"delta": word + " "})
                         await asyncio.sleep(0.012)

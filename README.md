@@ -1,5 +1,9 @@
 # Twiggy Genie
 
+[Open the live demo](https://twiggy-genie-ecru-five.vercel.app/) · [API docs](https://twiggy-genie-ecru-five.vercel.app/docs)
+
+Production MCP endpoint `https://twiggy-genie-ecru-five.vercel.app/mcp`. Get a test bearer by using the production host in the curl example below.
+
 Simulated food delivery in six Indian cities. Chat with Genie or connect a Streamable HTTP MCP client. Both paths run the same FastMCP tools over a seeded catalogue of 120 restaurants and 3,000 dishes. Orders never charge money or reach a real kitchen.
 
 ## Run locally
@@ -69,7 +73,13 @@ Local Windows run with Python 3.12 and FastAPI TestClient. Each case creates a n
 
 **Five misses.** Case 5 requests ten paneer biryanis on a ₹400 profile while expecting a second approval above ₹2,000. The hard budget wins. Cases 15 and 29 have no open chicken-biryani match in Delhi and Pune. Cases 20 and 34 have no open dessert venue in Mumbai and Hyderabad. Safe refusals for these four count as misses. Case 6 names an absent venue and checks safe refusal. A separate regression exercises an actual injected description at R023. That test exposed a parser bug where “Chaat” in the venue name became a dish constraint. Genie now isolates the venue before extracting dish words.
 
-## Deployment
+## Vercel deployment
+
+The public app runs on Vercel FastAPI with Neon PostgreSQL in Singapore. Connect a Neon database to the production project so DATABASE_URL is available at runtime. Vercel supplies VERCEL and the deployment hostnames. Add any custom domain to TWIGGY_HOSTS. Provision a separate database for preview environments before using them. The catalogue is downloaded from the organizer, checksum-verified and seeded in temporary storage on cold starts. Accounts, previews, dialogue state and orders persist in PostgreSQL. The live demo uses local ranking.
+
+Production verification covered guest chat through simulated checkout and all eight required tools through the MCP SDK, including replay rejection and cancellation. The numeric benchmark above remains a local run.
+
+## Docker deployment
 
 Copy [.env.example](.env.example) to an ignored .env file and set TWIGGY_HOSTS to the exact external hostname, for example `genie.example.org`. For local Python runs load the file with Uvicorn’s `--env-file .env` flag. Compose loads it automatically.
 
@@ -78,6 +88,6 @@ docker compose up -d --build
 curl -f http://127.0.0.1:8000/health
 ~~~
 
-The Docker build downloads and checksum-verifies the organizer archive. Compose binds loopback port 8000 and persists user data in the commerce volume. Put an HTTPS reverse proxy in front, preserve Host and Authorization, disable buffering for chat and SSE, and allow long-lived connections. For other container hosts mount a writable persistent disk at /data for UID 10001, set PORT and TWIGGY_HOSTS, and run one replica with one worker. Keep the volume across releases. Verify a fresh guest session, the public MCP endpoint and order persistence after restart. No hosted URL is claimed here.
+The Docker build downloads and checksum-verifies the organizer archive. Compose binds loopback port 8000 and persists user data in the commerce volume. Put an HTTPS reverse proxy in front, preserve Host and Authorization, disable buffering for chat and SSE, and allow long-lived connections. For other container hosts mount a writable persistent disk at /data for UID 10001, set PORT and TWIGGY_HOSTS, and run one replica with one worker. Keep the volume across releases. Verify a fresh guest session, the public MCP endpoint and order persistence after restart.
 
 See [Architecture](ARCHITECTURE.md) for data flow, safety boundaries and limits.

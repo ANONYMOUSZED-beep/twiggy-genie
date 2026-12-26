@@ -3,8 +3,7 @@
 import json
 import os
 import secrets
-import sqlite3
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import partial
 from hashlib import sha256
@@ -30,7 +29,8 @@ from pydantic import (
     StringConstraints,
 )
 
-from app import cart, catalogue, orders
+from app import cart, catalogue, orders, storage
+from app.storage import transaction as database
 
 local_identity = ContextVar("identity", default=None)
 
@@ -63,18 +63,8 @@ def token_digest(token: str) -> bytes:
     return sha256(token.encode("utf-8")).digest()
 
 
-@contextmanager
-def database(path: Path):
-    with closing(sqlite3.connect(path, timeout=5.0)) as connection:
-        connection.row_factory = sqlite3.Row
-        # Commit successful writes together; an exception rolls back the transaction.
-        with connection:
-            connection.execute("PRAGMA foreign_keys = ON")
-            yield connection
-
-
 def resolve_eval_profile(path: Path, token: str) -> CurrentProfile | None:
-    with database(path) as connection:
+    with database(path, write=False) as connection:
         row = connection.execute(
             """
             SELECT u.user_id, u.diet, u.allergens_json, u.city, u.budget, COALESCE(a.address,'') address,a.location
@@ -288,12 +278,30 @@ def create_app(
     path = Path(db_path if db_path is not None else os.getenv("TWIGGY_DB_PATH", ".twiggy/eval.sqlite3"))
 
     cat_path = Path(catalogue_path) if catalogue_path is not None else catalogue.catalogue_db_path()
+    if os.getenv("VERCEL"):
+        cat_path = Path("/tmp/catalogue-v1.sqlite3")
+        os.environ["TWIGGY_HOSTS"] = ",".join(
+            filter(
+                None,
+                [
+                    os.getenv("TWIGGY_HOSTS"),
+                    os.getenv("VERCEL_URL"),
+                    os.getenv("VERCEL_PROJECT_PRODUCTION_URL"),
+                    "twiggy-genie-ecru-five.vercel.app",
+                ],
+            )
+        )
     mcp = build_mcp(path, cat_path)
     mcp_http_app = mcp.streamable_http_app()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.getenv("VERCEL"):
+            from app.bootstrap import ensure_catalogue
+
+            await to_thread.run_sync(ensure_catalogue, cat_path)
+        if not storage.hosted():
+            path.parent.mkdir(parents=True, exist_ok=True)
         with database(path) as connection:
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS eval_users (
