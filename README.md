@@ -81,7 +81,3 @@ curl -f http://127.0.0.1:8000/health
 The Docker build downloads and checksum-verifies the organizer archive. Compose binds loopback port 8000 and persists user data in the commerce volume. Put an HTTPS reverse proxy in front, preserve Host and Authorization, disable buffering for chat and SSE, and allow long-lived connections. For other container hosts mount a writable persistent disk at /data for UID 10001, set PORT and TWIGGY_HOSTS, and run one replica with one worker. Keep the volume across releases. Verify a fresh guest session, the public MCP endpoint and order persistence after restart. No hosted URL is claimed here.
 
 See [Architecture](ARCHITECTURE.md) for data flow, safety boundaries and limits.
-
-## AI usage log
-
-Earlier AI assistance drafted the evaluator identity, transport, catalogue, cart, preview and checkout scaffold. Codex extended these with accounts, checkout, the simulator, dialogue policy, optional ranking, web UI, group invitations, tests, evaluation and deployment files. Automated checks used the official dataset, the Python MCP client and Chromium. The optional external model, microphone hardware, container build and live hosting were not verified. This log makes no claim of independent participant review.
