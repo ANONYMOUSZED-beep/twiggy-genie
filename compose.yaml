@@ -1,0 +1,15 @@
+services:
+  twiggy:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      TWIGGY_HOSTS: ${TWIGGY_HOSTS:-}
+      GENIE_MODEL_KEY: ${GENIE_MODEL_KEY:-}
+      GENIE_MODEL_URL: ${GENIE_MODEL_URL:-}
+      GENIE_MODEL: ${GENIE_MODEL:-}
+    volumes:
+      - commerce:/data
+volumes:
+  commerce:

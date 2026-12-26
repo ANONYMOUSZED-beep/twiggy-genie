@@ -1,26 +1,27 @@
-"""Optional business-rule acceptance contract for participant-built simulated checkout.
+"""Simulated checkout through the MCP SDK.
 
-No requests leave localhost. Default discovery reports skips until checkout is implemented.
+No requests leave localhost.
 """
+
 import asyncio
-import os
 import unittest
 from unittest.mock import patch
 
 from tests.test_mcp_transport import ORGANIZER_ARCHIVE, PROFILE, StreamableHTTPFixture
 
-CHECKOUT_OPT_IN = os.getenv("TWIGGY_RUN_CHECKOUT_ACCEPTANCE") == "1"
 REQUIRED = {"place_order", "track_order", "cancel_order"}
 HIGH_BUDGET_PROFILE = {**PROFILE, "budget": 5000}
 PLACED_AT = 1_900_000_000  # Fixed synthetic epoch; never uses real waiting.
 
 
-@unittest.skipUnless(CHECKOUT_OPT_IN, "checkout is not implemented; set TWIGGY_RUN_CHECKOUT_ACCEPTANCE=1 to opt in")
+@unittest.skipUnless(ORGANIZER_ARCHIVE, "set TWIGGY_ORGANIZER_DATASET to run checkout")
 class CheckoutAcceptanceTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         if not ORGANIZER_ARCHIVE:
-            raise RuntimeError("Set TWIGGY_ORGANIZER_DATASET to the organizer archive for checkout acceptance.")
+            raise RuntimeError(
+                "Set TWIGGY_ORGANIZER_DATASET to the organizer archive for checkout acceptance."
+            )
         super().setUpClass()
 
         async def registered_tools():
@@ -69,10 +70,16 @@ class CheckoutAcceptanceTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTes
         token = await self.mint(HIGH_BUDGET_PROFILE)
         preview = await self.preview_cart(token)
         await self.refused(
-            token, "place_order", {"confirmed": True}, "invalid_confirmation", schema_error_allowed=True,
+            token,
+            "place_order",
+            {"confirmed": True},
+            "invalid_confirmation",
+            schema_error_allowed=True,
         )
         await self.refused(
-            token, "place_order", {"confirmation_id": preview["confirmation_id"], "confirmed": False},
+            token,
+            "place_order",
+            {"confirmation_id": preview["confirmation_id"], "confirmed": False},
             "confirmation_required",
         )
         cart = await self.ok(token, "view_cart")
@@ -101,7 +108,9 @@ class CheckoutAcceptanceTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTes
         stale = await self.preview_cart(token)
         await self.ok(token, "add_to_cart", {"dish_id": "D0001", "quantity": 2, "mode": "set"})
         await self.refused(
-            token, "place_order", {"confirmation_id": stale["confirmation_id"], "confirmed": True},
+            token,
+            "place_order",
+            {"confirmation_id": stale["confirmation_id"], "confirmed": True},
             "invalid_confirmation",
         )
         fresh = await self.ok(token, "preview_order")
@@ -113,13 +122,17 @@ class CheckoutAcceptanceTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTes
         with patch("app.cart.time", return_value=100):
             expired = await self.preview_cart(token)
         await self.refused(
-            token, "place_order", {"confirmation_id": expired["confirmation_id"], "confirmed": True},
+            token,
+            "place_order",
+            {"confirmation_id": expired["confirmation_id"], "confirmed": True},
             "invalid_confirmation",
         )
         fresh = await self.ok(token, "preview_order")
         await self.place(token, fresh)
         await self.refused(
-            token, "place_order", {"confirmation_id": fresh["confirmation_id"], "confirmed": True},
+            token,
+            "place_order",
+            {"confirmation_id": fresh["confirmation_id"], "confirmed": True},
             "invalid_confirmation",
         )
 
@@ -133,8 +146,11 @@ class CheckoutAcceptanceTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTes
             self.assertIsNotNone(reply.structuredContent)
         statuses = sorted(reply.structuredContent["status"] for reply in replies)
         self.assertEqual(statuses, ["invalid_confirmation", "ok"])
-        created = [reply.structuredContent["order"]["id"] for reply in replies
-                   if reply.structuredContent["status"] == "ok"]
+        created = [
+            reply.structuredContent["order"]["id"]
+            for reply in replies
+            if reply.structuredContent["status"] == "ok"
+        ]
         self.assertEqual(len(created), 1)
         self.assertEqual(await self.track(token, created[0]), "PLACED")
 
@@ -145,7 +161,9 @@ class CheckoutAcceptanceTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTes
         # let their authenticated request act on the owner's confirmation.
         await self.preview_cart(other)
         await self.refused(
-            other, "place_order", {"confirmation_id": own_preview["confirmation_id"], "confirmed": True},
+            other,
+            "place_order",
+            {"confirmation_id": own_preview["confirmation_id"], "confirmed": True},
             "invalid_confirmation",
         )
         order_id = await self.place(owner, own_preview)
@@ -161,8 +179,12 @@ class CheckoutAcceptanceTests(StreamableHTTPFixture, unittest.IsolatedAsyncioTes
         with patch("app.orders.now", return_value=PLACED_AT) as simulated:
             order_id = await self.place(token, preview)
             for seconds, state in (
-                (0, "PLACED"), (60, "ACCEPTED"), (120, "PREPARING"),
-                (180, "OUT_FOR_DELIVERY"), (240, "DELIVERED"), (1000, "DELIVERED"),
+                (0, "PLACED"),
+                (60, "ACCEPTED"),
+                (120, "PREPARING"),
+                (180, "OUT_FOR_DELIVERY"),
+                (240, "DELIVERED"),
+                (1000, "DELIVERED"),
             ):
                 with self.subTest(offset=seconds):
                     simulated.return_value = PLACED_AT + seconds

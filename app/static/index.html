@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Twiggy Genie · Food delivery</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <b class="brand"><span>✦</span> twiggy <em>genie</em></b
+        ><button id="city">Bengaluru ⌄</button><span class="space"></span
+        ><button id="account">Sign in</button
+        ><button class="mobile" id="bag">Cart</button>
+      </nav>
+    </header>
+    <main>
+      <section id="chat">
+        <div class="bar">
+          <strong><i></i> Genie</strong><small>Food assistant</small
+          ><span class="space"></span
+          ><button id="sound" title="Toggle spoken replies">Voice off</button
+          ><button id="reset">＋ New chat</button>
+        </div>
+        <div id="messages" aria-live="polite">
+          <div id="welcome">
+            <svg viewBox="0 0 220 134" width="202" aria-hidden="true">
+              <ellipse cx="110" cy="122" rx="61" ry="5" fill="#f4e5d5" />
+              <g
+                stroke="#382820"
+                stroke-width="3.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M102 81L168 10M121 80L193 23" stroke-width="5" />
+                <path
+                  d="M73 63Q52 26 83 36Q96 15 109 53M126 64Q154 22 159 53Q180 50 160 73"
+                  fill="#95bc72"
+                />
+                <path
+                  d="M68 80Q61 52 80 53Q90 35 105 46Q127 30 138 55Q153 51 156 81"
+                  fill="#ffd06f"
+                />
+                <path
+                  d="M80 71Q87 43 101 59T128 60T145 72M94 73Q99 61 110 71"
+                  fill="none"
+                />
+                <path d="M87 111L88 121H134L135 110" fill="#ff672e" />
+                <path
+                  d="M49 70Q56 117 110 117Q163 117 171 70Z"
+                  fill="#ff7038"
+                />
+                <rect
+                  x="45"
+                  y="65"
+                  width="130"
+                  height="10"
+                  rx="5"
+                  fill="#fff4df"
+                />
+                <path d="M89 88v3M130 88v3M103 94Q110 103 117 94" fill="none" />
+                <path
+                  d="M73 87l4 4m66-4 4 4"
+                  stroke="#ffc495"
+                  stroke-width="5"
+                />
+                <path
+                  d="M42 16Q42 34 27 35Q42 36 42 52Q44 36 58 35Q44 33 42 16ZM191 66Q192 77 182 79Q192 80 191 92Q193 80 203 79Q193 77 191 66Z"
+                  fill="#ffcb49"
+                  stroke-width="2"
+                />
+                <path
+                  d="M110 30C98 20 119 16 109 6M124 29Q120 24 127 18"
+                  stroke="#ff7038"
+                  fill="none"
+                />
+              </g>
+            </svg>
+            <h1>What are you <em>craving?</em></h1>
+            <p>
+              Tell me your taste, budget or delivery time. I’ll find a match.
+            </p>
+            <div class="ideas">
+              <button data-q="Something spicy under ₹300">
+                <span>🌶️</span> Spicy under ₹300
+              </button>
+              <button data-q="A quick vegetarian lunch">
+                <span>🥗</span> Quick veg lunch
+              </button>
+              <button data-q="Find me a biryani">
+                <span>🍚</span> Find a biryani
+              </button>
+              <button data-q="A dessert under ₹200">
+                <span>🍮</span> Something sweet
+              </button>
+            </div>
+          </div>
+        </div>
+        <div id="confirm" hidden>
+          <button data-q="yes" class="primary">Yes, confirm</button>
+          <button data-q="no">No thanks</button>
+        </div>
+        <form id="composer">
+          <input
+            id="prompt"
+            maxlength="500"
+            autocomplete="off"
+            required
+            placeholder="Ask Genie for a dish or a craving…"
+            aria-label="Message Genie"
+          /><button id="mic" type="button" title="Speak" aria-label="Speak">
+            <svg
+              width="21"
+              height="21"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+            >
+              <rect x="9" y="2" width="6" height="13" rx="3" />
+              <path d="M5 10a7 7 0 0014 0M12 17v5M8 22h8" />
+            </svg></button
+          ><button class="primary send" aria-label="Send">↑</button>
+        </form>
+        <small class="note"
+          >Simulated orders only · No payment or real delivery</small
+        >
+      </section>
+      <aside>
+        <section id="cart">
+          <div class="bar">
+            <strong>Your cart</strong><span class="space"></span
+            ><small id="count">0 items</small
+            ><button class="mobile" id="closecart">×</button>
+          </div>
+          <div id="groupNote" hidden></div>
+          <div id="items"></div>
+          <div class="total">Subtotal <strong id="total">₹0</strong></div>
+          <button id="review" class="primary" data-q="preview" disabled>
+            Review order →
+          </button>
+          <button id="group">Invite a friend</button>
+          <input
+            id="link"
+            readonly
+            hidden
+            aria-label="Single-use invite link"
+          />
+        </section>
+        <section id="prefs">
+          <div class="bar">
+            <strong>Your preferences</strong><span class="space"></span
+            ><button id="edit">Edit</button>
+          </div>
+          <div id="preferences"></div>
+        </section>
+        <section id="tracking" hidden></section>
+      </aside>
+    </main>
+    <dialog id="modal">
+      <form id="details">
+        <button type="button" class="dismiss" aria-label="Close">×</button>
+        <h2 id="title"></h2>
+        <fieldset id="auth">
+          <label
+            >Email<input
+              name="email"
+              type="email"
+              required
+              autocomplete="email" /></label
+          ><label
+            >Password<input
+              name="password"
+              type="password"
+              minlength="10"
+              required
+              placeholder="At least 10 characters"
+          /></label>
+        </fieldset>
+        <fieldset id="profile">
+          <div class="pair">
+            <label
+              >City<select name="city">
+                <option>Bengaluru</option>
+                <option>Mumbai</option>
+                <option>Delhi</option>
+                <option>Chennai</option>
+                <option>Hyderabad</option>
+                <option>Pune</option>
+              </select></label
+            >
+            <label
+              >Diet<select name="diet">
+                <option value="veg">Vegetarian</option>
+                <option value="jain">Jain</option>
+                <option value="eggetarian">Eggetarian</option>
+                <option value="nonveg">Non-veg</option>
+              </select></label
+            >
+          </div>
+          <label
+            >Address<input name="address" required maxlength="100"
+          /></label>
+          <div class="pair">
+            <label
+              >Latitude (optional)<input
+                type="number"
+                min="-90"
+                max="90"
+                step="any"
+                name="lat" /></label
+            ><label
+              >Longitude<input
+                type="number"
+                min="-180"
+                max="180"
+                step="any"
+                name="lng"
+            /></label>
+          </div>
+          <label
+            >Allergens, separated by commas<input
+              name="allergens"
+              placeholder="Peanut, dairy, tree nut…"
+          /></label>
+          <label
+            >Budget in ₹<input
+              name="budget"
+              required
+              type="number"
+              min="0"
+              step="1"
+          /></label>
+          <small
+            >Saving preferences clears your cart. Without coordinates Genie
+            estimates travel from the city centre.</small
+          >
+        </fieldset>
+        <p id="error" role="alert"></p>
+        <button id="save" class="primary"></button
+        ><button type="button" id="toggle"></button>
+      </form>
+    </dialog>
+  </body>
+</html>

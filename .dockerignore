@@ -1,0 +1,8 @@
+*
+!app/
+!app/*.py
+!app/static/
+!app/static/*
+!requirements.txt
+!Dockerfile
+app/__pycache__/

@@ -1,12 +1,14 @@
-"""Twiggy's isolated evaluator identities. No commerce side effects."""
-from contextlib import asynccontextmanager, closing, contextmanager
-from functools import partial
-from hashlib import sha256
-from pathlib import Path
+"""Twiggy authentication, FastMCP tools and ASGI application."""
+
 import json
 import os
 import secrets
 import sqlite3
+from contextlib import asynccontextmanager, closing, contextmanager
+from contextvars import ContextVar
+from functools import partial
+from hashlib import sha256
+from pathlib import Path
 from time import time
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -18,9 +20,19 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StringConstraints
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+)
 
-from app import cart, catalogue
+from app import cart, catalogue, orders
+
+local_identity = ContextVar("identity", default=None)
 
 Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -38,6 +50,8 @@ class EvalProfile(BaseModel):
 
 class CurrentProfile(EvalProfile):
     user_id: str
+    address: str = ""
+    delivery_location: catalogue.DeliveryPoint | None = None
 
 
 class IssuedToken(BaseModel):
@@ -63,8 +77,9 @@ def resolve_eval_profile(path: Path, token: str) -> CurrentProfile | None:
     with database(path) as connection:
         row = connection.execute(
             """
-            SELECT u.user_id, u.diet, u.allergens_json, u.city, u.budget
+            SELECT u.user_id, u.diet, u.allergens_json, u.city, u.budget, COALESCE(a.address,'') address,a.location
             FROM eval_tokens t JOIN eval_users u ON u.user_id = t.user_id
+            LEFT JOIN accounts a ON a.user_id=u.user_id
             WHERE t.digest = ? AND t.expires_at > ?
             """,
             (token_digest(token), int(time())),
@@ -72,6 +87,7 @@ def resolve_eval_profile(path: Path, token: str) -> CurrentProfile | None:
     if row is None:
         return None
     values = dict(row)
+    values["delivery_location"] = json.loads(values.pop("location") or "null")
     values["allergens"] = json.loads(values.pop("allergens_json"))
     return CurrentProfile.model_validate(values)
 
@@ -101,8 +117,22 @@ class EvalTokenVerifier(TokenVerifier):
 def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
     mcp = FastMCP(
         "Twiggy Genie",
-        instructions="Synthetic catalogue, cart and confirmation preview. Orders are not placed.",
+        instructions="Simulated food delivery. Show the preview and obtain explicit consent before placement.",
         host="127.0.0.1",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[
+                "127.0.0.1:*",
+                "localhost:*",
+                "[::1]:*",
+                *os.getenv("TWIGGY_HOSTS", "").split(","),
+            ],
+            allowed_origins=[
+                "http://localhost:*",
+                "http://127.0.0.1:*",
+                *["https://" + h for h in os.getenv("TWIGGY_HOSTS", "").split(",") if h],
+            ],
+        ),
         streamable_http_path="/mcp",
         stateless_http=True,
         json_response=True,
@@ -118,6 +148,8 @@ def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
     @mcp.tool()
     def get_eval_profile() -> CurrentProfile:
         """Return the evaluator profile bound to your bearer. Takes no user ID."""
+        if local_identity.get() is not None:
+            return local_identity.get()
         access = get_access_token()
         if access is None or access.claims is None:
             raise PermissionError("Evaluator bearer required")
@@ -138,13 +170,24 @@ def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
         """Find open restaurants in your city with at least one eligible dish."""
         profile = catalogue.SafetyProfile.model_validate(get_eval_profile().model_dump())
         filters = catalogue.DishFilters(
-            veg=veg, max_price=max_price, min_spice_level=min_spice_level,
-            max_eta_minutes=max_eta_minutes, delivery_location=delivery_location,
+            veg=veg,
+            max_price=max_price,
+            min_spice_level=min_spice_level,
+            max_eta_minutes=max_eta_minutes,
+            delivery_location=delivery_location or get_eval_profile().delivery_location,
         )
-        return await to_thread.run_sync(partial(
-            catalogue.search, catalogue_path, profile, filters,
-            city=city, cuisine=cuisine, min_rating=min_rating, limit=limit,
-        ))
+        return await to_thread.run_sync(
+            partial(
+                catalogue.search,
+                catalogue_path,
+                profile,
+                filters,
+                city=city,
+                cuisine=cuisine,
+                min_rating=min_rating,
+                limit=limit,
+            )
+        )
 
     @mcp.tool()
     async def get_menu(
@@ -158,8 +201,11 @@ def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
         """Read safe menu candidates by restaurant ID, within your profile's city and budget."""
         profile = catalogue.SafetyProfile.model_validate(get_eval_profile().model_dump())
         filters = catalogue.DishFilters(
-            veg=veg, max_price=max_price, min_spice_level=min_spice_level,
-            max_eta_minutes=max_eta_minutes, delivery_location=delivery_location,
+            veg=veg,
+            max_price=max_price,
+            min_spice_level=min_spice_level,
+            max_eta_minutes=max_eta_minutes,
+            delivery_location=delivery_location or get_eval_profile().delivery_location,
         )
         return await to_thread.run_sync(catalogue.menu, catalogue_path, profile, restaurant_id, filters)
 
@@ -174,8 +220,15 @@ def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
         identity = get_eval_profile()
         profile = catalogue.SafetyProfile.model_validate(identity.model_dump())
         return await to_thread.run_sync(
-            cart.edit, path, catalogue_path, identity.user_id, profile,
-            dish_id, quantity, mode, restaurant_id,
+            cart.edit,
+            path,
+            catalogue_path,
+            identity.user_id,
+            profile,
+            dish_id,
+            quantity,
+            mode,
+            restaurant_id,
         )
 
     @mcp.tool()
@@ -192,11 +245,45 @@ def build_mcp(path: Path, catalogue_path: Path) -> FastMCP:
         profile = catalogue.SafetyProfile.model_validate(identity.model_dump())
         return await to_thread.run_sync(cart.preview, path, catalogue_path, identity.user_id, profile)
 
+    @mcp.tool()
+    async def place_order(
+        confirmation_id: str, confirmed: StrictBool = False, extra_confirmed: StrictBool = False
+    ) -> orders.Result:
+        """After explicit approval send confirmed=true. If extra_confirmation_required, ask again before retrying with extra_confirmed=true."""
+        return await to_thread.run_sync(
+            orders.place,
+            path,
+            catalogue_path,
+            get_eval_profile(),
+            confirmation_id,
+            confirmed,
+            extra_confirmed,
+        )
+
+    @mcp.tool()
+    async def track_order(order_id: str) -> orders.Result:
+        """Track your simulated order."""
+        return await to_thread.run_sync(orders.read, path, get_eval_profile().user_id, order_id)
+
+    @mcp.tool()
+    async def cancel_order(order_id: str) -> orders.Result:
+        """Cancel your order before preparation starts."""
+        return await to_thread.run_sync(orders.read, path, get_eval_profile().user_id, order_id, True)
+
+    @mcp.tool()
+    async def swap_item(dish_id: str, replacement_id: str, revision: int) -> cart.CartResult:
+        """Replace a line atomically using the latest view_cart revision."""
+        return await to_thread.run_sync(
+            cart.swap, path, catalogue_path, get_eval_profile().user_id, dish_id, replacement_id, revision
+        )
+
     return mcp
 
 
 def create_app(
-    db_path: str | Path | None = None, *, catalogue_path: str | Path | None = None,
+    db_path: str | Path | None = None,
+    *,
+    catalogue_path: str | Path | None = None,
 ) -> FastAPI:
     path = Path(db_path if db_path is not None else os.getenv("TWIGGY_DB_PATH", ".twiggy/eval.sqlite3"))
 
@@ -223,10 +310,11 @@ def create_app(
                 );
             """)
             cart.initialize_schema(connection)
+            orders.initialize(connection)
         async with mcp.session_manager.run():
             yield
 
-    application = FastAPI(title="Twiggy Genie: evaluator auth seed", lifespan=lifespan)
+    application = FastAPI(title="Twiggy Genie", lifespan=lifespan)
 
     @application.get("/health")
     def health():
@@ -253,11 +341,7 @@ def create_app(
         response: Response,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> CurrentProfile:
-        profile = (
-            resolve_eval_profile(path, credentials.credentials)
-            if credentials is not None
-            else None
-        )
+        profile = resolve_eval_profile(path, credentials.credentials) if credentials is not None else None
         if profile is None:
             raise HTTPException(
                 status_code=401,
@@ -267,6 +351,9 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return profile
 
+    from app.web import register
+
+    register(application, path, cat_path, mcp, read_current_profile)
     # Mount after the existing API routes so the MCP app does not shadow them.
     application.mount("/", mcp_http_app)
     return application

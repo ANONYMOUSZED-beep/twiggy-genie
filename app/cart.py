@@ -1,4 +1,5 @@
 """Evaluator carts and non-ordering previews. All state is scoped to bearer identity."""
+
 from contextlib import closing, contextmanager
 from functools import partial
 from hashlib import sha256
@@ -21,9 +22,20 @@ CONFIRMATION_TTL_SECONDS = 300
 Quantity = Annotated[int, Field(ge=0, le=MAX_ITEM_QUANTITY, strict=True)]
 EditMode = Literal["increment", "set"]
 CartStatus = Literal[
-    "ok", "empty_cart", "catalogue_unseeded", "not_found", "closed",
-    "diet", "allergen", "unsupported_allergen", "budget_exceeded",
-    "invalid_quantity", "quantity_limit", "cart_limit", "restaurant_mismatch",
+    "ok",
+    "empty_cart",
+    "catalogue_unseeded",
+    "not_found",
+    "closed",
+    "diet",
+    "allergen",
+    "unsupported_allergen",
+    "budget_exceeded",
+    "stale_cart",
+    "invalid_quantity",
+    "quantity_limit",
+    "cart_limit",
+    "restaurant_mismatch",
 ]
 
 
@@ -90,7 +102,8 @@ def cart_transaction(path: Path, *, write: bool):
 def cart_state(db: sqlite3.Connection, user_id: str) -> tuple[int, dict[str, int]]:
     revision = db.execute("SELECT revision FROM cart_revisions WHERE user_id = ?", (user_id,)).fetchone()
     lines = db.execute(
-        "SELECT dish_id, quantity FROM cart_lines WHERE user_id = ? ORDER BY dish_id", (user_id,),
+        "SELECT dish_id, quantity FROM cart_lines WHERE user_id = ? ORDER BY dish_id",
+        (user_id,),
     )
     return (revision["revision"] if revision else 0), {r["dish_id"]: r["quantity"] for r in lines}
 
@@ -135,10 +148,16 @@ def price_cart(
         blocked = catalogue.food_block_reason(profile, row, tags)
         if blocked is not None:
             return fail(status=blocked, blocked_dish_id=dish_id)
-        lines.append(CartLine(
-            dish_id=dish_id, restaurant_id=row["restaurant_id"], name=row["name"],
-            quantity=quantity, unit_price=row["price"], line_total=row["price"] * quantity,
-        ))
+        lines.append(
+            CartLine(
+                dish_id=dish_id,
+                restaurant_id=row["restaurant_id"],
+                name=row["name"],
+                quantity=quantity,
+                unit_price=row["price"],
+                line_total=row["price"] * quantity,
+            )
+        )
     subtotal = sum(line.line_total for line in lines)
     if subtotal > profile.budget:
         return fail(status="budget_exceeded", items=lines, subtotal=subtotal)
@@ -146,19 +165,30 @@ def price_cart(
 
 
 def view(
-    db_path: Path, catalogue_path: Path, user_id: str, profile: catalogue.SafetyProfile,
+    db_path: Path,
+    catalogue_path: Path,
+    user_id: str,
+    profile: catalogue.SafetyProfile,
 ) -> CartResult:
     with cart_transaction(db_path, write=False) as db:
+        profile = latest(db, user_id)
         revision, quantities = cart_state(db, user_id)
         return price_cart(load_dishes(catalogue_path, set(quantities)), profile, revision, quantities)
 
 
 def edit(
-    db_path: Path, catalogue_path: Path, user_id: str, profile: catalogue.SafetyProfile,
-    dish_id: str, quantity: Quantity, mode: EditMode, restaurant_id: str | None = None,
+    db_path: Path,
+    catalogue_path: Path,
+    user_id: str,
+    profile: catalogue.SafetyProfile,
+    dish_id: str,
+    quantity: Quantity,
+    mode: EditMode,
+    restaurant_id: str | None = None,
 ) -> CartResult:
     dish_id = dish_id.strip().upper()
     with cart_transaction(db_path, write=True) as db:
+        profile = latest(db, user_id)
         revision, quantities = cart_state(db, user_id)
         before = quantities.get(dish_id, 0)
         after = before + quantity if mode == "increment" else quantity
@@ -223,9 +253,13 @@ def cart_fingerprint(cart: CartResult) -> bytes:
 
 
 def preview(
-    db_path: Path, catalogue_path: Path, user_id: str, profile: catalogue.SafetyProfile,
+    db_path: Path,
+    catalogue_path: Path,
+    user_id: str,
+    profile: catalogue.SafetyProfile,
 ) -> PreviewResult:
     with cart_transaction(db_path, write=True) as db:
+        profile = latest(db, user_id)
         revision, quantities = cart_state(db, user_id)
         cart = price_cart(load_dishes(catalogue_path, set(quantities)), profile, revision, quantities)
         if cart.status != "ok":
@@ -248,13 +282,19 @@ def preview(
             (user_id, digest_text(confirmation_id), revision, cart_fingerprint(cart), expires_at, extra),
         )
         return PreviewResult(
-            status="ok", cart=cart, confirmation_id=confirmation_id, expires_at=expires_at,
+            status="ok",
+            cart=cart,
+            confirmation_id=confirmation_id,
+            expires_at=expires_at,
             requires_extra_confirmation=extra,
         )
 
 
 def active_preview(
-    db_path: Path, catalogue_path: Path, user_id: str, profile: catalogue.SafetyProfile,
+    db_path: Path,
+    catalogue_path: Path,
+    user_id: str,
+    profile: catalogue.SafetyProfile,
     confirmation_id: str,
 ) -> bool:
     """Internal read-only validity check; deliberately does not authorize or place orders."""
@@ -265,8 +305,36 @@ def active_preview(
         ).fetchone()
         if confirmation is None:
             return False
+        profile = latest(db, user_id)
         revision, quantities = cart_state(db, user_id)
         if revision != confirmation["revision"]:
             return False
         cart = price_cart(load_dishes(catalogue_path, set(quantities)), profile, revision, quantities)
         return cart.status == "ok" and compare_digest(cart_fingerprint(cart), confirmation["cart_digest"])
+
+
+def latest(db, uid):
+    row = db.execute("SELECT * FROM eval_users WHERE user_id=?", (uid,)).fetchone()
+    return catalogue.SafetyProfile(**dict(row), allergens=json.loads(row["allergens_json"]))
+
+
+def swap(path, cat, uid, dish_id, replacement_id, revision):
+    with cart_transaction(path, write=True) as db:
+        rev, qty = cart_state(db, uid)
+        profile = latest(db, uid)
+        rows = load_dishes(cat, set(qty) | {replacement_id})
+        before = price_cart(rows, profile, rev, qty)
+        if rev != revision or dish_id not in qty or dish_id == replacement_id:
+            return before.model_copy(update={"status": "stale_cart"})
+        count = qty.pop(dish_id) + qty.get(replacement_id, 0)
+        if count > MAX_ITEM_QUANTITY:
+            return before.model_copy(update={"status": "quantity_limit"})
+        qty[replacement_id] = count
+        result = price_cart(rows, profile, rev + 1, qty)
+        if result.status != "ok":
+            return before.model_copy(update={"status": result.status})
+        db.execute("DELETE FROM cart_lines WHERE user_id=? AND dish_id=?", (uid, dish_id))
+        db.execute("INSERT OR REPLACE INTO cart_lines VALUES (?,?,?)", (uid, replacement_id, count))
+        db.execute("UPDATE cart_revisions SET revision=revision+1 WHERE user_id=?", (uid,))
+        db.execute("DELETE FROM cart_previews WHERE user_id=?", (uid,))
+        return result

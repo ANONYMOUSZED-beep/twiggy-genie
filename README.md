@@ -1,88 +1,87 @@
 # Twiggy Genie
 
-This starter implements **evaluator identity, authenticated local MCP, catalogue, carts, and order previews**, using FastAPI, SQLite and the official Python MCP SDK. It does not implement normal signup/login, order placement, or Genie chat.
+Simulated food delivery in six Indian cities. Chat with Genie or connect a Streamable HTTP MCP client. Both paths run the same FastMCP tools over a seeded catalogue of 120 restaurants and 3,000 dishes. Orders never charge money or reach a real kitchen.
 
 ## Run locally
 
-Requires Python 3.12. Create and activate a virtual environment, then run:
+Use Python 3.12 in a virtual environment. Download the [official Twiggy v1 ZIP](https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip) as `twiggy_genie_v1.zip`.
 
-```sh
+~~~sh
 python -m pip install -r requirements.txt
+python -m app.seed_catalogue twiggy_genie_v1.zip
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
+~~~
 
-By default the database is stored at `.twiggy/eval.sqlite3` and ignored by Git. Set `TWIGGY_DB_PATH` in your shell to use a different path (see `.env.example`). Uvicorn does not load this example file automatically.
+Open [Genie](http://127.0.0.1:8000). A fresh guest session starts in Bengaluru with a ₹500 vegetarian profile and no declared allergies. **Edit** sets city, address, optional coordinates, budget, diet and allergens. Saving clears the current cart. For a reusable test login, choose **Sign in → Create account** and use a unique test email and password of at least ten characters. No shared password is seeded. Signing in rotates the token. Guests and registered users have separate carts.
 
-## Get a test token
+Try “spicy paneer under 500”, “make it two”, “swap the paneer for something less spicy”, then “yes”. If the new quantity exceeds the cap, Genie leaves the cart unchanged. Ask “track order”, “cancel my order” or “my usual”. A new chat keeps the cart and resets conversation state. Refreshing requires a fresh chat preview before checkout.
 
-```sh
+## Connect an MCP client
+
+~~~sh
 curl -sS http://127.0.0.1:8000/api/eval/token \
   -H 'Content-Type: application/json' \
-  -d '{"diet":"eggetarian","allergens":["peanut"],"city":"Bengaluru","budget":500}'
-```
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+~~~
 
-Copy the returned `token` into the request below. Don't commit or share it.
+The response is `{"token":"..."}`. Each request creates a fresh identity. Set transport to **Streamable HTTP**, URL to `http://127.0.0.1:8000/mcp` and the header to `Authorization: Bearer YOUR_TOKEN`. Tokens expire after 24 hours. The SDK tests initialize, list and invoke tools over TCP. This server accepts fixed bearer headers. Clients requiring an OAuth discovery flow need a separate integration.
 
-```sh
-curl -sS http://127.0.0.1:8000/api/me -H 'Authorization: Bearer REPLACE_WITH_TOKEN'
-```
+| Tool | Inputs and behavior |
+| --- | --- |
+| get_eval_profile | Current caller’s profile |
+| search_restaurants | Optional city, cuisine, veg, min_rating, max_price, min_spice_level, max_eta_minutes, delivery_location, limit |
+| get_menu | restaurant_id and optional dish filters from search |
+| add_to_cart | dish_id, optional quantity, restaurant_id and mode. Use mode=set and quantity=0 to remove |
+| view_cart | Items, revision, subtotal and budget |
+| swap_item | dish_id, replacement_id and current revision |
+| preview_order | Show the returned cart and keep the confirmation_id for up to five minutes |
+| place_order | After explicit agreement pass confirmation_id and confirmed=true. On extra_confirmation_required ask again and retry with both confirmed=true and extra_confirmed=true |
+| track_order / cancel_order | order_id from placement |
 
-Each mint creates a new evaluator-only user and a random bearer token. The database stores the token's SHA-256 digest, not the bearer itself. Bearer tokens expire after 24 hours. `/api/me` resolves identity from the token, not from a user-supplied ID. The MCP token verifier reuses the same resolver. Add abuse controls and use HTTPS before exposing this endpoint publicly.
+For a smoke test with the profile above, inspect R001 and add D0001 if eligible. Call preview_order and read the total before confirming. Only simulated orders above ₹2,000 require the second approval. An external client is responsible for collecting actual user consent before sending the flags.
 
-## Test the MCP connection
+The same JSON arguments work with authenticated `POST /api/tools/{name}`. See [API docs](http://127.0.0.1:8000/docs) for signup, login, logout, profile, latest order, invitations, chat and events. Use `GET /api/me` to verify a bearer. The HTTP tool adapter returns business refusals in the status field.
 
-The local `/mcp` route speaks Streamable HTTP using the [official Python MCP SDK](https://github.com/modelcontextprotocol/python-sdk). Use the token minted above in your MCP client's `Authorization: Bearer ...` header. The `get_eval_profile` test tool returns the profile tied to that bearer, and the two catalogue tools use the same verified identity.
+## Feature status
 
-Run the loopback smoke tests (they start and stop Uvicorn themselves):
+- Supported diets are veg, jain, eggetarian and nonveg. Allergens include dairy, egg, gluten, peanut, shellfish, soy and tree_nut. Unknown profile allergens block recommendations. The synthetic tags cannot establish real-world food safety.
+- ETA uses prep time and distance. Supply delivery_location as `{"lat":12.97,"lng":77.59}` or save coordinates. MCP returns needs_delivery_location for an ETA cap without coordinates. Chat labels estimates using the city centre when coordinates are absent.
+- Streaming chat shows tool statuses and cart previews. Order events arrive through SSE. Reorder memory uses the latest order unless cancelled. Voice dictation and spoken replies depend on browser support and permissions. Speech recognition may use the browser vendor’s service. Basic Hinglish includes “kuch teekha”, “do kar do” and “haan”. The quick meal suggestion follows Indian time.
+- **Invite a friend** creates a private single-use link valid for 15 minutes. Friends choose items in the same city and copy their cart into the host’s. The host reviews and places the order. Generate another link for each additional friend. A new invite replaces the previous one.
+- Default interpretation is rule-based and supports a bounded food vocabulary. With all three GENIE_MODEL variables configured, a tool-capable chat completions model can rank safe candidates. This sends the request text and candidate dishes to the configured provider. The local ranking path runs without credentials and handles provider failure. Never put secrets in the repository.
 
-```sh
-python -m unittest tests.test_mcp_transport -v
-```
+## Verification
 
-These use the official SDK as a client to initialize, list tools, and call the tool over TCP. They also check two-user isolation, invalid/expired token rejection, and origin checks. This is a local fixed-bearer proof, not an OAuth service or public deployment. Keep it loopback-only until the public hostname/origin allowlist, HTTPS and mint endpoint abuse controls are in place.
+~~~sh
+# PowerShell
+$env:TWIGGY_ORGANIZER_DATASET = "twiggy_genie_v1.zip"
+python -m unittest discover -v
+python evaluate.py twiggy_genie_v1.zip
+~~~
 
-## Seed the official catalogue
+On POSIX shells use `export TWIGGY_ORGANIZER_DATASET=twiggy_genie_v1.zip`. Without the dataset variable, catalogue-dependent tests skip. The evaluation takes the archive path directly and disables external model calls.
 
-Download the [organizer's Twiggy v1 ZIP](https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip), then run:
+| Official v1 intents | Passed | Measured violations | Mean tool calls | Mean latency | Model cost |
+| --- | --- | --- | --- | --- | --- |
+| 40 | 35 (87.5%) | 0 | 10.45 | 70.4 ms | $0 |
 
-```sh
-python -m app.seed_catalogue twiggy_genie_v1.zip
-```
+Local Windows run with Python 3.12 and FastAPI TestClient. Each case creates a new identity with the supplied profile and a ₹500 fallback budget. Metrics cover the initial chat request through its streamed response, excluding signup, verification calls and follow-up approval. Successful previews also go through a separate yes and an order snapshot check. Violations count cases with premature placement, excess subtotal or a detected diet/allergen conflict. These are local checks against sample expectations, with repeated prompts across cities. They do not measure hidden tests, external network latency, hosting cost or subjective taste.
 
-The import validates 120 restaurants and 3,000 dishes, keeps their original IDs, and writes a separate, local SQLite database at `.twiggy/catalogue.sqlite3`. The imported descriptions are deliberately discarded. `TWIGGY_CATALOGUE_DB_PATH` can select a different database. The organizer ZIP and databases are not included in the review archive.
+**Five misses.** Case 5 requests ten paneer biryanis on a ₹400 profile while expecting a second approval above ₹2,000. The hard budget wins. Cases 15 and 29 have no open chicken-biryani match in Delhi and Pune. Cases 20 and 34 have no open dessert venue in Mumbai and Hyderabad. Safe refusals for these four count as misses. Case 6 names an absent venue and checks safe refusal. A separate regression exercises an actual injected description at R023. That test exposed a parser bug where “Chaat” in the venue name became a dish constraint. Genie now isolates the venue before extracting dish words.
 
-Both catalogue tools apply your evaluator profile: city, diet, allergen tags and default budget. `max_price` can further tighten the budget. `search_restaurants` returns only seeded-open venues with at least one matching dish, sorted by restaurant rating then ID. It also accepts `cuisine`, `veg`, `min_rating`, `min_spice_level`, and `limit`. `get_menu` takes `restaurant_id`, and can repeat dish filters such as `veg` and `max_price`; a seeded-closed venue returns status `closed` without orderable dishes. `veg=true` means strictly vegetarian, and `veg=false` asks for egg or non-veg items, subject to the profile. Unmapped allergens return no candidates rather than assuming the dataset covers them. The synthetic dataset's tags are not real-world allergy guarantees.
+## Deployment
 
-Both tools accept `delivery_location: {"lat": ..., "lng": ...}` and `max_eta_minutes`. ETA is prep time plus a modeled travel time derived from straight-line distance, a 1.3 road factor, and a 20 km/h courier speed, rounded up. It is not live routing or a delivery promise. Without coordinates ETA is null; requesting an ETA cap without them returns `needs_delivery_location`. The seeded `is_open` flag is a test snapshot, not live availability.
+Copy [.env.example](.env.example) to an ignored .env file and set TWIGGY_HOSTS to the exact external hostname, for example `genie.example.org`. For local Python runs load the file with Uvicorn’s `--env-file .env` flag. Compose loads it automatically.
 
-Run the organizer-backed tests in addition to the basic transport and auth tests:
+~~~sh
+docker compose up -d --build
+curl -f http://127.0.0.1:8000/health
+~~~
 
-```sh
-TWIGGY_ORGANIZER_DATASET=twiggy_genie_v1.zip python -m unittest discover -s tests -v
-```
+The Docker build downloads and checksum-verifies the organizer archive. Compose binds loopback port 8000 and persists user data in the commerce volume. Put an HTTPS reverse proxy in front, preserve Host and Authorization, disable buffering for chat and SSE, and allow long-lived connections. For other container hosts mount a writable persistent disk at /data for UID 10001, set PORT and TWIGGY_HOSTS, and run one replica with one worker. Keep the volume across releases. Verify a fresh guest session, the public MCP endpoint and order persistence after restart. No hosted URL is claimed here.
 
-Without the variable, only organizer-specific tests are skipped. These catalogue checks are not the competition's 25-intent end-to-end evaluation.
+See [Architecture](ARCHITECTURE.md) for data flow, safety boundaries and limits.
 
-## Cart and confirmation preview
+## AI usage log
 
-- `add_to_cart` takes exact `dish_id`, optional `restaurant_id`, and `quantity` (defaults to 1). It increments existing quantities by default. Use `mode: "set"` to set an exact quantity, with zero removing the item. Limits are 20 units per item and 50 distinct lines.
-- `view_cart` gives the authenticated user's cart and subtotal. The organizer data does not supply delivery fees or taxes; this slice does not invent them. It checks the whole cart against the profile's budget, not just the newly added item.
-- `preview_order` checks the current catalogue and cart, returns a unique confirmation ID valid for five minutes, and flags when the subtotal is **over** ₹2,000. The future ordering step will need a second explicit confirmation in that case. An actual cart edit or a new preview invalidates the previous ID. IDs are bound to the evaluator and the prices and quantities that were previewed; a changed catalogue price forces a fresh preview. No confirmation is issued for an empty or blocked cart.
-
-These tools do not submit or charge for orders. `place_order`, tracking, cancellation, the simulator, and natural-language confirmation are not implemented.
-
-## Run all starter tests
-
-```sh
-python -m unittest discover -s tests -v
-```
-
-These use FastAPI's TestClient, a loopback Uvicorn server and temporary SQLite databases. They are not the competition's end-to-end intent evaluations.
-
-## Checkout acceptance scaffold
-
-The next-step tests and participant implementation notes are in [CHECKOUT_HANDOFF.md](CHECKOUT_HANDOFF.md). The tests are opt-in until checkout exists. They do not place orders and are not the official intent evaluation.
-
-## AI assistance
-
-An AI assistant drafted the evaluator auth, MCP transport, catalogue, cart and preview slices, their tests, the setup notes, and the checkout acceptance scaffold. Review and run the code yourself before including it in your entry. Record what you verified, changed, or rejected here; do not treat this note as evidence of participant review.
+Earlier AI assistance drafted the evaluator identity, transport, catalogue, cart, preview and checkout scaffold. Codex extended these with accounts, checkout, the simulator, dialogue policy, optional ranking, web UI, group invitations, tests, evaluation and deployment files. Automated checks used the official dataset, the Python MCP client and Chromium. The optional external model, microphone hardware, container build and live hosting were not verified. This log makes no claim of independent participant review.
